@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FlappyBird WASM</title>
+    <style>
+      :root {
+        --bg: #0a0f12;
+        --fg: #d9e5ee;
+        --accent: #7ad9a0;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: radial-gradient(circle at 20% 20%, #132430, var(--bg));
+        color: var(--fg);
+        font-family: "JetBrains Mono", Menlo, Consolas, monospace;
+      }
+      #root {
+        width: min(96vw, calc(88vh * 288 / 512), 420px);
+      }
+      #status {
+        font-size: 12px;
+        color: var(--accent);
+        margin-bottom: 10px;
+      }
+      #canvas {
+        width: 100%;
+        height: auto;
+        aspect-ratio: 288 / 512;
+        border: 1px solid #2a6b4f;
+        border-radius: 8px;
+        display: block;
+        background: #000;
+        outline: none;
+        image-rendering: pixelated;
+        touch-action: none;
+      }
+      #hint {
+        margin-top: 8px;
+        font-size: 12px;
+        opacity: 0.8;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="root">
+      <div id="status">FlappyBird WASM bootstrapping...</div>
+      <canvas id="canvas" tabindex="1" oncontextmenu="event.preventDefault()"></canvas>
+      <div id="hint">Keys: SPACE start/flap, A toggle AI ON/OFF, ESC quit (touch anywhere = start/flap)</div>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+    <script>
+      const statusEl = document.getElementById("status");
+      const canvas = document.getElementById("canvas");
+      window.__flappyInputBridge = window.__flappyInputBridge || { flap: 0, aiToggle: 0 };
+
+      const policyRuntime = {
+        ready: false,
+        busy: false,
+        failed: false,
+        inputName: "input",
+        outputName: "output",
+        session: null,
+        last: [0.5, 0.5],
+      };
+      window.__flappyPolicyRuntime = policyRuntime;
+      let audioUnlocked = false;
+      let lastHudInputMs = 0;
+
+      function getAudioDevices() {
+        if (
+          typeof window === "undefined" ||
+          !window.miniaudio ||
+          !Array.isArray(window.miniaudio.devices)
+        ) {
+          return [];
+        }
+        return window.miniaudio.devices.filter((d) => !!(d && d.webaudio));
+      }
+
+      async function unlockAudioContext() {
+        try {
+          if (
+            typeof window !== "undefined" &&
+            window.miniaudio &&
+            typeof window.miniaudio.unlock === "function"
+          ) {
+            window.miniaudio.unlock();
+          }
+
+          const devices = getAudioDevices();
+          for (const device of devices) {
+            if (
+              device.webaudio &&
+              typeof device.webaudio.resume === "function" &&
+              device.webaudio.state === "suspended"
+            ) {
+              await device.webaudio.resume();
+            }
+          }
+
+          const postDevices = getAudioDevices();
+          audioUnlocked =
+            postDevices.length > 0 &&
+            postDevices.every((d) => d.webaudio && d.webaudio.state === "running");
+        } catch (_) {
+          audioUnlocked = false;
+        }
+      }
+
+      function heuristicFromInput(input) {
+        let sum = 0.0;
+        for (let i = 0; i < input.length; ++i) {
+          sum += input[i];
+        }
+        const mean = input.length > 0 ? sum / input.length : 127.5;
+        const flap = Math.min(0.95, Math.max(0.05, 1.0 - mean / 255.0));
+        return [1.0 - flap, flap];
+      }
+
+      function normalizePair(raw0, raw1) {
+        const p0 = Number.isFinite(raw0) ? Math.max(0.0, Math.min(1.0, raw0)) : 0.5;
+        const p1 = Number.isFinite(raw1) ? Math.max(0.0, Math.min(1.0, raw1)) : 0.5;
+        const sum = p0 + p1;
+        if (sum <= 1e-6) return [0.5, 0.5];
+        return [p0 / sum, p1 / sum];
+      }
+
+      function queueHudInputFromPointerEvent(event) {
+        const nowMs = performance.now();
+        if (nowMs - lastHudInputMs < 40) {
+          return;
+        }
+        lastHudInputMs = nowMs;
+
+        let clientX = Number.NaN;
+        let clientY = Number.NaN;
+        if (event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+          clientX = event.clientX;
+          clientY = event.clientY;
+        } else if (
+          event &&
+          event.touches &&
+          event.touches.length > 0 &&
+          Number.isFinite(event.touches[0].clientX) &&
+          Number.isFinite(event.touches[0].clientY)
+        ) {
+          clientX = event.touches[0].clientX;
+          clientY = event.touches[0].clientY;
+        }
+
+        const debug = window.__flappyDebug || {};
+        const rect = canvas.getBoundingClientRect();
+        if (
+          !Number.isFinite(clientX) ||
+          !Number.isFinite(clientY) ||
+          !Number.isFinite(rect.width) ||
+          !Number.isFinite(rect.height) ||
+          rect.width <= 0 ||
+          rect.height <= 0
+        ) {
+          window.__flappyInputBridge.flap = 1;
+          return;
+        }
+
+        const normX = (clientX - rect.left) / rect.width;
+        const normY = (clientY - rect.top) / rect.height;
+        const x = normX * canvas.width;
+        const y = normY * canvas.height;
+
+        const aiX = debug.aiButtonX;
+        const aiY = debug.aiButtonY;
+        const aiW = debug.aiButtonW;
+        const aiH = debug.aiButtonH;
+
+        const hasButtonMetrics = [aiX, aiY, aiW, aiH].every(Number.isFinite);
+        if (!hasButtonMetrics) {
+          window.__flappyInputBridge.flap = 1;
+          return;
+        }
+
+        const inAiButton = x >= aiX && x <= aiX + aiW && y >= aiY && y <= aiY + aiH;
+        if (inAiButton) {
+          window.__flappyInputBridge.aiToggle = 1;
+          return;
+        }
+        // Any non-AI touch should behave like SPACE for mobile/tablet start+flap.
+        window.__flappyInputBridge.flap = 1;
+      }
+
+      window.__flappyInfer = function (input) {
+        const runtime = window.__flappyPolicyRuntime;
+        if (!Array.isArray(input)) {
+          return runtime.last;
+        }
+
+        if (runtime.ready && runtime.session && !runtime.busy) {
+          runtime.busy = true;
+          const tensorData = Float32Array.from(input);
+          const tensor = new ort.Tensor("float32", tensorData, [1, 4, 84, 84]);
+          const feeds = {};
+          feeds[runtime.inputName] = tensor;
+
+          runtime.session
+            .run(feeds)
+            .then((outputs) => {
+              const output = outputs[runtime.outputName] || outputs[Object.keys(outputs)[0]];
+              if (output && output.data && output.data.length >= 2) {
+                runtime.last = normalizePair(output.data[0], output.data[1]);
+              }
+            })
+            .catch(() => {
+              runtime.failed = true;
+            })
+            .finally(() => {
+              runtime.busy = false;
+            });
+
+          return runtime.last;
+        }
+
+        if (!runtime.ready || runtime.failed) {
+          runtime.last = heuristicFromInput(input);
+        }
+        return runtime.last;
+      };
+
+      window.__flappyInferAsync = async function (input) {
+        const runtime = window.__flappyPolicyRuntime;
+        if (!Array.isArray(input)) {
+          return runtime.last;
+        }
+        if (!runtime.ready || !runtime.session || runtime.failed) {
+          runtime.last = heuristicFromInput(input);
+          return runtime.last;
+        }
+
+        const tensorData = Float32Array.from(input);
+        const tensor = new ort.Tensor("float32", tensorData, [1, 4, 84, 84]);
+        const feeds = {};
+        feeds[runtime.inputName] = tensor;
+
+        try {
+          const outputs = await runtime.session.run(feeds);
+          const output = outputs[runtime.outputName] || outputs[Object.keys(outputs)[0]];
+          if (output && output.data && output.data.length >= 2) {
+            runtime.last = normalizePair(output.data[0], output.data[1]);
+            return runtime.last;
+          }
+        } catch (_) {
+          runtime.failed = true;
+        }
+        runtime.last = heuristicFromInput(input);
+        return runtime.last;
+      };
+
+      async function initPolicyRuntime() {
+        try {
+          if (typeof ort === "undefined") {
+            policyRuntime.failed = true;
+            statusEl.textContent = "WASM ready (AI heuristic fallback)";
+            return;
+          }
+
+          const ortCdnBase = "https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/";
+          const hardwareThreads =
+            typeof navigator !== "undefined" && Number.isFinite(navigator.hardwareConcurrency)
+              ? navigator.hardwareConcurrency
+              : 1;
+          ort.env.wasm.wasmPaths = ortCdnBase;
+          ort.env.wasm.numThreads = Math.max(1, Math.min(4, hardwareThreads));
+          ort.env.wasm.proxy = true;
+          ort.env.wasm.simd = true;
+          let modelSource = "/trained_models/flappy_bird_rl.onnx";
+          if (
+            typeof Module !== "undefined" &&
+            Module &&
+            Module.FS &&
+            typeof Module.FS.readFile === "function"
+          ) {
+            try {
+              modelSource = Module.FS.readFile("/trained_models/flappy_bird_rl.onnx");
+            } catch (_) {
+              modelSource = "/trained_models/flappy_bird_rl.onnx";
+            }
+          }
+          const session = await ort.InferenceSession.create(modelSource, {
+            executionProviders: ["webgpu", "wasm"],
+            graphOptimizationLevel: "all",
+          });
+
+          policyRuntime.session = session;
+          policyRuntime.inputName = session.inputNames[0] || "input";
+          policyRuntime.outputName = session.outputNames[0] || "output";
+          policyRuntime.ready = true;
+          statusEl.textContent = "WASM ready (AI model loaded)";
+        } catch (err) {
+          policyRuntime.failed = true;
+          statusEl.textContent = "WASM ready (AI heuristic fallback)";
+        }
+      }
+
+      var Module = window.Module || {};
+      Module.canvas = canvas;
+      Module.preRun = Module.preRun || [];
+      Module.postRun = Module.postRun || [];
+      Module.postRun.push(() => {
+        canvas.focus();
+        initPolicyRuntime();
+      });
+      Module.setStatus = (text) => {
+        if (!policyRuntime.ready && !policyRuntime.failed) {
+          statusEl.textContent = text || "running";
+        }
+      };
+      window.Module = Module;
+
+      canvas.addEventListener(
+        "pointerdown",
+        (event) => {
+          canvas.focus();
+          unlockAudioContext();
+          queueHudInputFromPointerEvent(event);
+        },
+        { passive: true }
+      );
+      canvas.addEventListener(
+        "touchstart",
+        (event) => {
+          event.preventDefault();
+          canvas.focus();
+          unlockAudioContext();
+          queueHudInputFromPointerEvent(event);
+        },
+        { passive: false }
+      );
+      canvas.addEventListener(
+        "click",
+        (event) => {
+          canvas.focus();
+          unlockAudioContext();
+          queueHudInputFromPointerEvent(event);
+        },
+        { passive: true }
+      );
+      window.addEventListener("keydown", unlockAudioContext, { passive: true });
+    </script>
+    {{{ SCRIPT }}}
+  </body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "name": "flappybird-wasm-rl-grpo",
+  "version": "1.0.0",
+  "description": "Flappy Bird in C++/Raylib with WASM v2 runtime and RL policy inference.",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "Kim woonggon",
+  "license": "MIT",
+  "devDependencies": {
+    "playwright": "^1.58.2"
+  }
+}
