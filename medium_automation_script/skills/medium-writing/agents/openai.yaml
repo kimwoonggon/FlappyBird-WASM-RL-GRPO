@@ -1,0 +1,4 @@
+interface:
+  display_name: "Medium Writing"
+  short_description: "Plan and draft SEO-focused Medium posts"
+  default_prompt: "Use $medium-writing to plan and draft a technical Medium article with SEO-ready title, tags, and figure/equation placeholders."
